@@ -23,7 +23,7 @@
  */
 
 import { createProvider, openAICompletionsApi, type ApiKeyAuth, type Model } from "@earendil-works/pi-ai";
-import type { ExtensionAPI, MessageEndEvent } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, MessageEndEvent } from "@earendil-works/pi-coding-agent";
 
 import { createUsageFooter } from "./billing";
 import { BASE_URL, fetchDeepInfraModels, fallbackModels, PROVIDER_ID } from "./models";
@@ -76,16 +76,21 @@ export default function (pi: ExtensionAPI): void {
 	// 2. Swap in the live public catalog lazily (fire-and-forget, never awaited,
 	//    honors the session abort signal). Works with or without an API key.
 	let lastFetch = 0;
-	const refreshCatalog = async (signal?: AbortSignal): Promise<void> => {
+	const refreshCatalog = async (ctx: ExtensionContext): Promise<void> => {
 		if (Date.now() - lastFetch < CATALOG_TTL_MS) return;
 		lastFetch = Date.now(); // mark in-flight so a slow/stalled fetch can't re-enter
 		try {
-			const live = await fetchDeepInfraModels(signal);
+			const live = await fetchDeepInfraModels(ctx.signal);
 			models.splice(0, models.length, ...live);
 		} catch (error) {
-			console.warn(
-				`[pi-deepinfra] catalog fetch failed (${error instanceof Error ? error.message : String(error)}); keeping ${models.length} fallback/known models`,
-			);
+			// Surface via pi's standard UI mechanism (chat timeline, non-interrupting);
+			// fall back to console only when there is no UI (mirrors pi's own runner).
+			const message = `[pi-deepinfra] catalog fetch failed (${error instanceof Error ? error.message : String(error)}); keeping ${models.length} fallback/known models`;
+			if (ctx.hasUI) {
+				ctx.ui.notify(message, "warning");
+			} else {
+				console.warn(message);
+			}
 		}
 	};
 
@@ -93,7 +98,7 @@ export default function (pi: ExtensionAPI): void {
 	const footer = createUsageFooter(pi, PROVIDER_ID);
 
 	pi.on("session_start", (_event, ctx) => {
-		void refreshCatalog(ctx.signal);
+		void refreshCatalog(ctx);
 		void footer.onSessionStart(ctx);
 	});
 	pi.on("message_end", (event: MessageEndEvent, ctx) => {
@@ -112,13 +117,20 @@ export default function (pi: ExtensionAPI): void {
 	pi.registerCommand("deepinfra-billing", {
 		description: "Refresh DeepInfra monthly usage shown in the footer",
 		handler: async (_args, ctx) => {
-			await footer.refreshMonthly(ctx);
-			ctx.ui.notify(
-				ctx.model?.provider === PROVIDER_ID
-					? "DeepInfra monthly usage refreshed"
-					: "DeepInfra monthly usage refreshed (not active model)",
-				"info",
+			const ok = await footer.refreshMonthly(ctx);
+			if (ok) {
+				ctx.ui.notify(
+					ctx.model?.provider === PROVIDER_ID
+						? "DeepInfra monthly usage refreshed"
+						: "DeepInfra monthly usage refreshed (not active model)",
+					"info",
+				);
+			} else {
+				ctx.ui.notify(
+					"DeepInfra monthly usage refresh failed (network/auth error); keeping last-known value",
+				"error",
 			);
+			}
 		},
 	});
 }

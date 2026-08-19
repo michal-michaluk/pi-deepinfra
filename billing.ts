@@ -61,21 +61,22 @@ export interface UsageFooter {
 	onSessionCompact(ctx: ExtensionContext): void;
 	onModelSelect(ctx: ExtensionContext): void;
 	onShutdown(): void;
-	refreshMonthly(ctx: ExtensionContext): Promise<void>;
+	/** Refresh monthly usage. Resolves true on success, false on failure (network/auth/unconfigured). */
+	refreshMonthly(ctx: ExtensionContext): Promise<boolean>;
 	render(ctx: ExtensionContext): void;
 }
 
 export function createUsageFooter(pi: ExtensionAPI, providerId: string): UsageFooter {
 	const STATUS_KEY = "deepinfra";
 	let monthly: MonthlyUsage | null = null;
-	let monthlyInFlight: Promise<void> | null = null;
+	let monthlyInFlight: Promise<boolean> | null = null;
 
 	const isActiveProvider = (ctx: ExtensionContext) => ctx.model?.provider === providerId;
 
-	async function fetchMonthly(ctx: ExtensionContext): Promise<void> {
+	async function fetchMonthly(ctx: ExtensionContext): Promise<boolean> {
 		const auth = await ctx.modelRegistry.getProviderAuth(providerId);
 		const apiKey = auth?.auth.apiKey;
-		if (!apiKey) return; // unconfigured — leave monthly hidden
+		if (!apiKey) return false; // unconfigured — leave monthly hidden
 
 		try {
 			const headers = { Authorization: `Bearer ${apiKey}` };
@@ -86,30 +87,32 @@ export function createUsageFooter(pi: ExtensionAPI, providerId: string): UsageFo
 				}),
 				fetch(`${BILLING_BASE}/payment/config`, { headers, signal: ctx.signal }),
 			]);
-			if (!usageRes.ok || !configRes.ok) return;
+			if (!usageRes.ok || !configRes.ok) return false;
 			const usage = (await usageRes.json()) as DeepInfraUsageResponse;
 			const config = (await configRes.json()) as DeepInfraConfigResponse;
 			const current = usage.months?.[0];
-			if (!current) return;
+			if (!current) return false;
 			const limit = typeof config.limit === "number" && config.limit > 0 ? config.limit : null;
 			monthly = {
 				spentUsd: (current.total_cost ?? 0) / 100, // API returns cents
 				limitUsd: limit,
 				fetchedAt: Date.now(),
 			};
+			return true;
 		} catch {
 			// network/auth errors: keep last-known monthly value, never crash the session
+			return false;
 		}
 	}
 
-	async function refreshMonthly(ctx: ExtensionContext): Promise<void> {
-		if (monthly && Date.now() - monthly.fetchedAt < MONTHLY_TTL_MS) return;
+	async function refreshMonthly(ctx: ExtensionContext): Promise<boolean> {
+		if (monthly && Date.now() - monthly.fetchedAt < MONTHLY_TTL_MS) return true;
 		if (!monthlyInFlight) {
 			monthlyInFlight = fetchMonthly(ctx).finally(() => {
 				monthlyInFlight = null;
 			});
 		}
-		await monthlyInFlight;
+		return await monthlyInFlight;
 	}
 
 	function render(ctx: ExtensionContext): void {
@@ -125,6 +128,7 @@ export function createUsageFooter(pi: ExtensionAPI, providerId: string): UsageFo
 		// model/provider mid-session doesn't mix their tokens into our totals.
 		let t = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 		for (const entry of ctx.sessionManager.getEntries()) {
+			if (entry.type !== "message") continue; // only message entries carry role/provider/usage
 			const msg = entry.message;
 			if (msg?.role !== "assistant") continue; // only assistant messages carry provider attribution
 			if (msg.provider !== providerId) continue; // DeepInfra-only usage
@@ -179,8 +183,9 @@ export function createUsageFooter(pi: ExtensionAPI, providerId: string): UsageFo
 		},
 		async refreshMonthly(ctx) {
 			monthly = null; // force refetch
-			await refreshMonthly(ctx);
+			const ok = await refreshMonthly(ctx);
 			render(ctx);
+			return ok;
 		},
 		render,
 	};
